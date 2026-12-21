@@ -5,7 +5,7 @@ import pytest
 pytest.importorskip("pydantic_ai")
 
 from pydantic_ai.exceptions import ModelHTTPError  # noqa: E402
-from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart  # noqa: E402
+from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart  # noqa: E402
 from pydantic_ai.models.function import FunctionModel  # noqa: E402
 
 from wombat_harness import LLMError, LLMRequestError  # noqa: E402
@@ -64,6 +64,73 @@ def test_read_then_reply(ws):
     assert [e.kind for e in ev] == ["thought", "tool", "result", "reply"]
     assert ev[0].text == "reading it" and "return a - b" in ev[2].detail
     assert "return a - b" in tool_returns(s)[0]  # the observation reached the model
+
+
+def test_context_trimming_elides_old_outputs_before_dropping_calls(ws):
+    from wombat_harness.agent.loop import ELIDED
+
+    for i in range(6):
+        (ws.root / f"{i}.txt").write_text(str(i) * 3500)
+    s = Script(*(call("read_file", path=f"{i}.txt") for i in range(6)), say("done"))
+    _, reply, _ = run(s, ws, "compare the files")
+    assert reply == "done"
+    outputs = tool_returns(s)
+    assert len(outputs) == 6 and outputs[0] == ELIDED and "55555" in outputs[-1]
+    assert "00000" in tool_returns(s, 1)[0]  # earlier requests weren't edited in place
+    last = s.seen[-1]
+    assert last[0].parts[0].content == "compare the files"
+    assert sum(len(o) for o in outputs) + len(last[-1].instructions) <= 16_000
+    for response, request in zip(last[1::2], last[2::2]):
+        assert response.parts[0].tool_call_id == request.parts[0].tool_call_id
+
+
+def test_old_turns_dropped_before_current_task(ws):
+    s = Script(*(say("r" * 400) for _ in range(4)))
+    a = PydanticAIAgent(s.model, ws, context_chars=1900)
+    for i in range(4):
+        a.run_turn(f"task {i} " + "y" * 300, lambda e: None, lambda *args: True)
+    prompts = [p.content for m in s.seen[-1] for p in m.parts if isinstance(p, UserPromptPart)]
+    assert prompts[-1].startswith("task 3") and not prompts[0].startswith("task 0")
+    assert s.seen[-1][0].parts[0].content == prompts[0]
+
+
+def test_context_trimming_after_denial_keeps_only_the_new_task(ws):
+    s = Script(call("edit_file", path="a.py", old="a - b", new="a + b"), say("ok"))
+    a = PydanticAIAgent(s.model, ws, context_chars=1)
+    a.run_turn("edit it", lambda e: None, lambda *args: False)
+    a.run_turn("just explain it", lambda e: None, lambda *args: True)
+    [request] = s.seen[-1]
+    [part] = request.parts
+    assert isinstance(part, UserPromptPart) and part.content == "just explain it"
+    assert request.instructions
+
+
+def read_and_edit():
+    return ModelResponse(parts=[
+        ToolCallPart("read_file", {"path": "a.py"}, tool_call_id="read"),
+        ToolCallPart("edit_file", {"path": "a.py", "old": "a - b", "new": "a + b"}, tool_call_id="edit"),
+    ])
+
+
+def test_context_trimming_keeps_latest_batch_across_approval(ws):
+    s = Script(call("list_dir"), read_and_edit(), say("done"))
+    _, reply, _ = run(s, ws, "fix it", context_chars=1)
+    assert reply == "done"
+    prompt, response, results = s.seen[-1]
+    assert prompt.parts[0].content == "fix it"
+    assert [p.tool_call_id for p in response.parts] == ["read", "edit"]
+    assert {p.tool_call_id for p in results.parts} == {"read", "edit"}
+    assert "return a - b" in tool_returns(s)[0]
+
+
+def test_context_trimming_drops_a_whole_approved_batch_when_it_gets_old(ws):
+    s = Script(read_and_edit(), call("list_dir"), say("done"))
+    _, reply, _ = run(s, ws, "fix it", context_chars=1)
+    assert reply == "done"
+    prompt, response, results = s.seen[-1]
+    assert prompt.parts[0].content == "fix it"
+    [call_part], [result_part] = response.parts, results.parts
+    assert call_part.tool_name == "list_dir" and call_part.tool_call_id == result_part.tool_call_id
 
 
 def test_ask_policy_gates_edit_with_diff_preview(ws):

@@ -14,18 +14,22 @@ import asyncio
 import json
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 
 from pydantic_ai import (
     Agent, ApprovalRequired, DeferredToolRequests, DeferredToolResults, RunContext, ToolDenied, UsageLimits,
 )
+from pydantic_ai.capabilities import ProcessHistory
 from pydantic_ai.exceptions import (
     ModelAPIError, ModelHTTPError, UnexpectedModelBehavior, UsageLimitExceeded,
 )
-from pydantic_ai.messages import ModelRequest, TextPart, ToolCallPart, ToolReturnPart
+from pydantic_ai.messages import (
+    ModelMessage, ModelRequest, ModelResponse, TextPart, ToolCallPart, ToolReturnPart, UserPromptPart,
+)
 from pydantic_ai.models import Model
 
 from ..agent.loop import (
-    DENIED_NOTE, LOOP_AFTER, REPEAT_NOTE, Approve, Emit, Event, Policy, Resolve, fail_note, needs_approval,
+    DENIED_NOTE, ELIDED, LOOP_AFTER, REPEAT_NOTE, Approve, Emit, Event, Policy, Resolve, fail_note, needs_approval,
 )
 from ..agent.missing import Fix, describe, detect_missing
 from ..agent.tools import Bash, EditFile, Grep, ListDir, ReadFile, ToolError, WriteFile, clip, relativize
@@ -59,8 +63,10 @@ class PydanticAIAgent:
         workspace: Workspace,
         policy: Policy = Policy.ASK,
         max_steps: int = 25,
+        context_chars: int = 16_000,
     ):
         self.workspace, self.policy, self.max_steps = workspace, policy, max_steps
+        self.context_chars = context_chars
         self._emit: Emit = lambda e: None
         self._seen: Counter[tuple[str, str]] = Counter()
         self._repeats = 0
@@ -164,6 +170,60 @@ class PydanticAIAgent:
             return [*history[:-1], ModelRequest(parts=[*history[-1].parts, *closing])]
         return [*history, ModelRequest(parts=closing)]
 
+    async def _trim(self, messages: list[ModelMessage]) -> list[ModelMessage]:
+        """Budget text like the builtin loop. The task and latest observation can exceed it."""
+        # An async processor avoids dispatching a worker thread before every model request.
+        def size(m: ModelMessage) -> int:
+            return sum(len(p.tool_name) + len(p.args_as_json_str()) if isinstance(p, ToolCallPart)
+                       else len(str(getattr(p, "content", ""))) for p in m.parts)
+
+        history = list(messages)
+        # Only the current instructions are sent, even on an approval resume (prompt=None).
+        instructions = history[-1].instructions if history and isinstance(history[-1], ModelRequest) else None
+        excess = sum(map(size, history)) + len(instructions or "") - self.context_chars
+        if not history or excess <= 0:
+            return history
+
+        # Approval can split one batch's results across several ModelRequests.
+        # Don't elide any part of the latest observation.
+        latest = max((i for i, m in enumerate(history) if isinstance(m, ModelResponse)), default=0)
+        for i, request in enumerate(history[:latest]):
+            if not isinstance(request, ModelRequest):
+                continue
+            parts = list(request.parts)
+            for j, p in enumerate(parts):
+                if isinstance(p, ToolReturnPart) and isinstance(p.content, str) and len(p.content) > len(ELIDED):
+                    parts[j] = replace(p, content=ELIDED)
+                    history[i] = replace(request, parts=parts)
+                    excess -= len(p.content) - len(ELIDED)
+                    if excess <= 0:
+                        return history
+
+        # A denied batch can share a request with the next prompt. Remove its returns
+        # together with the old turn, preserving the prompt and request metadata.
+        prompts = [(i, j) for i, m in enumerate(history) if isinstance(m, ModelRequest)
+                   for j, p in enumerate(m.parts) if isinstance(p, UserPromptPart)]
+        if not prompts:
+            return history
+        start, head = 0, history[0]
+        for i, j in prompts[1:]:
+            request = history[i]
+            excess -= size(head) + sum(map(size, history[start + 1:i]))
+            start, head = i, replace(request, parts=request.parts[j:])
+            excess -= size(request) - size(head)
+            if excess <= 0:
+                return [head, *history[start + 1:]]
+
+        # Drop old steps up to the next response, keeping the current task.
+        keep = start + 1
+        for i in range(keep + 1, latest + 1):
+            if isinstance(history[i], ModelResponse):
+                excess -= sum(map(size, history[keep:i]))
+                keep = i
+                if excess <= 0:
+                    break
+        return [head, *history[keep:]]
+
     # -- tools ----------------------------------------------------------------------------
     def _run(self, ctx: RunContext, call) -> str:
         call = relativize(call, self.workspace)
@@ -205,7 +265,7 @@ class PydanticAIAgent:
         # retries=3 matches the builtin engine's tolerance for bad replies (pydantic-ai's default of 1
         # gives up after a single malformed tool call).
         agent = Agent(model, instructions=self._instructions, output_type=[str, DeferredToolRequests],
-                      model_settings={"temperature": 0.2}, retries=3)
+                      model_settings={"temperature": 0.2}, retries=3, capabilities=[ProcessHistory(self._trim)])
 
         @agent.tool(sequential=True)
         def list_dir(ctx: RunContext, path: str = ".") -> str:
